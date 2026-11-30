@@ -829,7 +829,41 @@ def submit(
     reservation: Optional[str] = typer.Option(
         None,
         help="The reservation to use for the job. If not specified, no reservation will be used.",
-    )
+    ),
+    name: Optional[str] = typer.Option(
+        None, help="The name of the job."
+    ),
+    standard_input: Optional[str] = typer.Option(
+        None, help="Path of the file to use as standard input of the job."
+    ),
+    standard_output: Optional[str] = typer.Option(
+        None, help="Path of the file for the standard output of the job."
+    ),
+    standard_error: Optional[str] = typer.Option(
+        None, help="Path of the file for the standard error of the job."
+    ),
+    constraints: Optional[str] = typer.Option(
+        None, help="Node constraints (e.g. features) for the job."
+    ),
+    nodes: Optional[int] = typer.Option(
+        None, min=1, help="Number of nodes (API version >=2.6.2)."
+    ),
+    tasks_per_node: Optional[int] = typer.Option(
+        None, min=1,
+        help="Number of tasks per node (API version >=2.6.2). On PBS it requires `--nodes`.",
+    ),
+    cpus_per_task: Optional[int] = typer.Option(
+        None, min=1,
+        help="Number of CPUs per task (API version >=2.6.2). On PBS it requires `--nodes`.",
+    ),
+    memory_per_node: Optional[int] = typer.Option(
+        None, min=1, metavar="MiB",
+        help="Memory per node in MiB (API version >=2.6.2). On PBS it requires `--nodes`.",
+    ),
+    time_limit: Optional[int] = typer.Option(
+        None, min=1, metavar="MINUTES",
+        help="Wall time limit of the job in minutes (API version >=2.6.2).",
+    ),
 ):
     """Submit a batch script to the workload manager of the target system."""
 
@@ -838,28 +872,31 @@ def submit(
 
     envvars = {var.split("=", 1)[0]: var.split("=", 1)[1] for var in env_vars}
 
+    job_options: dict = dict(
+        system_name=system,
+        working_dir=working_dir,
+        env_vars=envvars,
+        account=account,
+        partition=partition,
+        reservation=reservation,
+        name=name,
+        standard_input=standard_input,
+        standard_output=standard_output,
+        standard_error=standard_error,
+        constraints=constraints,
+        nodes=nodes,
+        tasks_per_node=tasks_per_node,
+        cpus_per_task=cpus_per_task,
+        memory_per_node=memory_per_node,
+        time_limit=time_limit,
+    )
+    if is_remote_script(job_script):
+        job_options["script_remote_path"] = job_script.split("://", 1)[1]
+    else:
+        job_options["script_local_path"] = job_script
+
     try:
-        if is_remote_script(job_script):
-            p = job_script.split("://", 1)[1]
-            result = asyncio.run(client.submit(
-                system_name=system,
-                script_remote_path=p,
-                working_dir=working_dir,
-                env_vars=envvars,
-                account=account,
-                partition=partition,
-                reservation=reservation,
-            ))
-        else:
-            result = asyncio.run(client.submit(
-                system_name=system,
-                script_local_path=job_script,
-                working_dir=working_dir,
-                env_vars=envvars,
-                account=account,
-                partition=partition,
-                reservation=reservation,
-            ))
+        result = asyncio.run(client.submit(**job_options))
 
         json_out(result)
     except Exception as e:
