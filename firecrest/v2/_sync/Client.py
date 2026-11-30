@@ -2296,10 +2296,10 @@ class Firecrest:
             ("memory_per_node", "memoryPerNode", memory_per_node),
             ("time_limit", "timeLimit", time_limit),
         ]
-        for arg, key, value in resource_params:
-            if value is not None:
+        for arg, field, amount in resource_params:
+            if amount is not None:
                 self._require_version("2.6.2", f"The `{arg}` parameter")
-                data["job"][key] = value
+                data["job"][field] = amount
 
         resp = self._post_request(
             endpoint=f"/compute/{system_name}/jobs",
