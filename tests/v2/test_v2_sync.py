@@ -406,6 +406,118 @@ def test_job_submit_reservation_old_api(valid_client):
                             script_str="...", reservation="res_a")
 
 
+def test_job_submit_optional_params(valid_client, fc_server):
+    data = read_json_file("v2/responses/job_submit.json")
+    fc_server.expect_oneshot_request(
+        "/compute/cluster/jobs",
+        method="POST",
+        json={
+            "job": {
+                "working_directory": "/path/to/dir",
+                "script": "...",
+                "env": ["VAR=value"],
+                "name": "myjob",
+                "standardInput": "/dev/null",
+                "standardOutput": "job.out",
+                "standardError": "job.err",
+                "constraints": "gpu",
+                "nodes": 2,
+                "tasksPerNode": 4,
+                "cpusPerTask": 8,
+                "memoryPerNode": 1024,
+                "timeLimit": 30,
+            }
+        },
+    ).respond_with_json(data["response"], status=data["status_code"])
+    resp = valid_client.submit(
+        "cluster", "/path/to/dir",
+        script_str="...",
+        env_vars=["VAR=value"],
+        name="myjob",
+        standard_input="/dev/null",
+        standard_output="job.out",
+        standard_error="job.err",
+        constraints="gpu",
+        nodes=2,
+        tasks_per_node=4,
+        cpus_per_task=8,
+        memory_per_node=1024,
+        time_limit=30,
+    )
+    assert resp == data["response"]
+
+
+def test_job_submit_job_description_old_api(valid_client, fc_server):
+    # These fields are not new in 2.6.2 and must not be version-gated
+    data = read_json_file("v2/responses/job_submit.json")
+    valid_client.set_api_version("2.6.1")
+    fc_server.expect_oneshot_request(
+        "/compute/cluster/jobs",
+        method="POST",
+        json={
+            "job": {
+                "working_directory": "/path/to/dir",
+                "script": "...",
+                "name": "myjob",
+                "standardInput": "/dev/null",
+                "standardOutput": "job.out",
+                "standardError": "job.err",
+                "constraints": "gpu",
+            }
+        },
+    ).respond_with_json(data["response"], status=data["status_code"])
+    resp = valid_client.submit(
+        "cluster", "/path/to/dir",
+        script_str="...",
+        name="myjob",
+        standard_input="/dev/null",
+        standard_output="job.out",
+        standard_error="job.err",
+        constraints="gpu",
+    )
+    assert resp == data["response"]
+
+
+@pytest.mark.parametrize(
+    "arg",
+    ["nodes", "tasks_per_node", "cpus_per_task", "memory_per_node",
+     "time_limit"],
+)
+def test_job_submit_resources_old_api(valid_client, arg):
+    valid_client.set_api_version("2.6.1")
+    with pytest.raises(NotImplementedOnAPIversion, match=arg):
+        valid_client.submit("cluster", "/path/to/dir",
+                            script_str="...", **{arg: 1})
+
+
+def test_job_info_old_api(valid_client):
+    # The default arguments must work with any version of the API
+    data = read_json_file("v2/responses/job_info.json")
+    valid_client.set_api_version("2.2.6")
+    resp = valid_client.job_info("cluster")
+    assert resp == data["response"]["jobs"]
+
+
+def test_job_info_allusers_old_api(valid_client):
+    valid_client.set_api_version("2.2.6")
+    with pytest.raises(NotImplementedOnAPIversion):
+        valid_client.job_info("cluster", allusers=True)
+
+
+def test_cp_old_api(valid_client, fc_server):
+    valid_client.set_api_version("2.2.7")
+    fc_server.expect_oneshot_request(
+        "/filesystem/cluster/transfer/cp", method="POST"
+    ).respond_with_json({"transferJob": {"jobId": 1}}, status=201)
+    resp = valid_client.cp("cluster", "/path/a", "/path/b",
+                           blocking=False)
+    assert resp == {"transferJob": {"jobId": 1}}
+
+    with pytest.raises(NotImplementedOnAPIversion):
+        valid_client.cp("cluster", "/path/a", "/path/b",
+                        dereference=True, blocking=False)
+
+
 def test_job_submit_no_script(valid_client):
     with pytest.raises(ValueError) as excinfo:
         valid_client.submit("cluster", "/path/to/dir")
@@ -434,7 +546,7 @@ def _version_header_client(httpserver, app_version):
 
 def test_api_version_autodetect(httpserver):
     client = _version_header_client(httpserver, "2.6.1")
-    assert str(client._api_version) == "2.6.0"
+    assert str(client._api_version) == "2.6.2"
     client.systems()
     assert str(client._api_version) == "2.6.1"
 
@@ -442,13 +554,13 @@ def test_api_version_autodetect(httpserver):
 def test_api_version_autodetect_invalid_version(httpserver):
     client = _version_header_client(httpserver, "2.x.x")
     client.systems()
-    assert str(client._api_version) == "2.6.0"
+    assert str(client._api_version) == "2.6.2"
 
 
 def test_api_version_autodetect_no_header(httpserver):
     client = _version_header_client(httpserver, None)
     client.systems()
-    assert str(client._api_version) == "2.6.0"
+    assert str(client._api_version) == "2.6.2"
 
 
 def test_api_version_explicit_disables_autodetect(httpserver):

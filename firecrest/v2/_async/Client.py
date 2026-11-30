@@ -653,7 +653,7 @@ class AsyncFirecrest:
         self.retry_policy: RetryPolicy = (
             retry_policy if retry_policy is not None else RetryPolicy()
         )
-        self._api_version: Version = parse("2.6.0")
+        self._api_version: Version = parse("2.6.2")
         # Set to `True` when the user sets the version explicitly, in which
         # case the version detected from the response headers is ignored
         self._api_version_explicit: bool = False
@@ -663,7 +663,7 @@ class AsyncFirecrest:
 
     def set_api_version(self, api_version: str) -> None:
         """Set the version of the api of firecrest. By default it will be
-        assumed that you are using version 2.5.4 or compatible, until the
+        assumed that you are using version 2.6.2 or compatible, until the
         version is detected from the `f7t-appversion` header of the
         responses. Calling this method disables the automatic detection of
         the version from the response headers. The version is parsed by the
@@ -1700,7 +1700,9 @@ class AsyncFirecrest:
         :param timeout: the maximum time to wait for the job to complete
         :calls: POST `/filesystem/{system_name}/transfer/cp`
         """
-        self._require_version("2.2.8", "cp dereferencing")
+        if dereference:
+            self._require_version("2.2.8", "cp dereferencing")
+
         data: dict[str, Any] = {
             "sourcePath": source_path,
             "targetPath": target_path,
@@ -2193,7 +2195,8 @@ class AsyncFirecrest:
         :param script_remote_path: path to the job script on the remote
                                    filesystem
         :param env_vars: environment variables to be set before running the
-                         job
+                         job, either as a dictionary or as a list of
+                         `NAME=value` strings
         :param account: the account to be used for the job
         :param partition: the partition to be used for the job
         :param reservation: the reservation to be used for the job
@@ -2202,11 +2205,15 @@ class AsyncFirecrest:
         :param standard_output: path of the file for standard output
         :param standard_error: path of the file for standard error
         :param constraints: node constraints (e.g. features) for the job
-        :param nodes: number of nodes
-        :param tasks_per_node: number of tasks per node
-        :param cpus_per_task: number of CPUs per task
-        :param memory_per_node: memory per node
-        :param time_limit: time limit of the job
+        :param nodes: number of nodes (API version >=2.6.2)
+        :param tasks_per_node: number of tasks per node (API version
+                               >=2.6.2). On PBS it requires `nodes`.
+        :param cpus_per_task: number of CPUs per task (API version >=2.6.2).
+                              On PBS it requires `nodes`.
+        :param memory_per_node: memory per node in MiB (API version
+                                >=2.6.2). On PBS it requires `nodes`.
+        :param time_limit: wall time limit of the job in minutes (API
+                           version >=2.6.2)
         :calls: POST `/compute/{system_name}/jobs`
         """
 
@@ -2229,8 +2236,9 @@ class AsyncFirecrest:
             }
         }
         if script_remote_path:
-            self._require_version("2.2.6",
-                             "submitting a job from a remote script path")
+            self._require_version(
+                "2.2.6", "submitting a job from a remote script path"
+            )
 
             if not script_remote_path.startswith("/"):
                 raise ValueError(
@@ -2265,21 +2273,28 @@ class AsyncFirecrest:
             self._require_version("2.5.4", "reservation override")
             data["job"]["reservation"] = reservation
 
-        optional_params = {
+        # Accepted by every version of the API that the client supports
+        job_params = {
             "name": name,
             "standardInput": standard_input,
             "standardOutput": standard_output,
             "standardError": standard_error,
             "constraints": constraints,
-            "nodes": nodes,
-            "tasksPerNode": tasks_per_node,
-            "cpusPerTask": cpus_per_task,
-            "memoryPerNode": memory_per_node,
-            "timeLimit": time_limit,
         }
-        for key, value in optional_params.items():
+        for key, value in job_params.items():
             if value is not None:
-                self._require_version("2.6.2", f"`{key}`")
+                data["job"][key] = value
+
+        resource_params = [
+            ("nodes", "nodes", nodes),
+            ("tasks_per_node", "tasksPerNode", tasks_per_node),
+            ("cpus_per_task", "cpusPerTask", cpus_per_task),
+            ("memory_per_node", "memoryPerNode", memory_per_node),
+            ("time_limit", "timeLimit", time_limit),
+        ]
+        for arg, key, value in resource_params:
+            if value is not None:
+                self._require_version("2.6.2", f"The `{arg}` parameter")
                 data["job"][key] = value
 
         resp = await self._post_request(
@@ -2287,7 +2302,6 @@ class AsyncFirecrest:
             json_data=data
         )
         return self._check_response(resp, 201)
-
 
     @_with_correlation_id  # type: ignore
     async def job_info(
@@ -2323,7 +2337,7 @@ class AsyncFirecrest:
         url = f"/compute/{system_name}/jobs"
         url = f"{url}/{jobid}" if jobid else url
 
-        if allusers is not None:
+        if allusers:
             self._require_version("2.2.7", "The `allusers` parameter")
 
         if account is not None:
