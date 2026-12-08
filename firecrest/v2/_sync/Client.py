@@ -100,7 +100,16 @@ class ExternalTransfer:
                 timeout=timeout
             )
 
-    def wait_for_streamer_job_to_listen(self):
+    def wait_for_streamer_job_to_listen(self, timeout=None):
+        """Wait for the transfer job of a `streamer` transfer to start
+        running, i.e. to be ready to accept connections.
+
+        :param timeout: the maximum time to wait for the job to start
+                        running in seconds. If the timeout is set and
+                        the job is not running by then, a
+                        `TransferJobTimeoutException` will be raised.
+                        By default there is no limit.
+        """
         job_id = self._transfer_info.get("transferJob", {}).get("jobId")
         if job_id is None:
             raise MultipartUploadException(
@@ -116,9 +125,35 @@ class ExternalTransfer:
             )
 
         with ensure_correlation_id(self._correlation_id):
-            self._wait_for_streamer_job_to_listen(system_name, job_id)
+            self._wait_for_streamer_job_to_listen(
+                system_name,
+                job_id,
+                timeout=timeout
+            )
 
-    def _wait_for_streamer_job_to_listen(self, system_name, job_id):
+    def _wait_for_streamer_job_to_listen(
+        self,
+        system_name,
+        job_id,
+        timeout=None
+    ):
+        timeout_time = (
+            time.time() + timeout
+            if timeout is not None else None
+        )
+
+        def check_timeout(sleep_time):
+            if (
+                timeout_time is not None and
+                time.time() + sleep_time > timeout_time
+            ):
+                self._client.log(
+                    logging.DEBUG,
+                    f"Job {job_id} did not start running in {timeout} "
+                    f"seconds"
+                )
+                raise TransferJobTimeoutException(self._transfer_info)
+
         for i in sleep_generator():
             try:
                 job = self._client.job_info(system_name, job_id)
@@ -132,6 +167,7 @@ class ExternalTransfer:
                         f"Job {job_id} information is not yet available, will "
                         f"sleep for {i} seconds."
                     )
+                    check_timeout(i)
                     time.sleep(i)
                     continue
                 else:
@@ -159,6 +195,7 @@ class ExternalTransfer:
                 logging.DEBUG,
                 f"Job {job_id} state is {state}. Will sleep for {i} seconds."
             )
+            check_timeout(i)
             time.sleep(i)
 
 
@@ -296,7 +333,7 @@ class ExternalUpload(ExternalTransfer):
                 resp = self._client._session.put(
                     url=url,
                     content=chunk_reader(f, self.chunk_size),
-                    timeout=None,
+                    timeout=self._client.transfer_timeout,
                     headers={
                         "Content-Length": str(content_length)
                     }
@@ -306,7 +343,7 @@ class ExternalUpload(ExternalTransfer):
             resp = self._client._session.put(
                 url=url,
                 content=chunk_reader(self._local_file, self.chunk_size),
-                timeout=None,
+                timeout=self._client.transfer_timeout,
                 headers={
                     "Content-Length": str(content_length)
                 }
@@ -353,7 +390,8 @@ class ExternalUpload(ExternalTransfer):
         )
         resp = self._client._session.post(
             url=url,
-            data=checksum
+            data=checksum,
+            timeout=self._client.transfer_timeout
         )
         if resp.status_code >= 400:
             raise MultipartUploadException(
@@ -458,7 +496,8 @@ class ExternalDownload(ExternalTransfer):
 
         with self._client._session.stream(
             "GET",
-            download_url
+            download_url,
+            timeout=self._client.transfer_timeout
         ) as resp:
             resp.raise_for_status()
 
@@ -650,6 +689,21 @@ class Firecrest:
         self.timeout: Any = None
         # type is Any because of some incompatibility between httpx and
         # requests library
+
+        #: The timeout of the requests that transfer file data to and from
+        #: the staging area (S3) in external transfers: the upload of each
+        #: part, the request that completes a multipart upload and the
+        #: download from the stage. :attr:`timeout` does not apply to
+        #: these requests.
+        #:
+        #: The default allows 30 seconds to connect and 5 minutes of
+        #: inactivity while sending or receiving data, so a slow transfer
+        #: that keeps progressing succeeds, while a stalled one raises a
+        #: `httpx.TimeoutException`. It can be a float, a tuple or a
+        #: `httpx.Timeout`; set it to `None` to disable the timeout.
+        self.transfer_timeout: Any = httpx.Timeout(
+            connect=30.0, read=300.0, write=300.0, pool=None
+        )
 
         #: Disable all logging from the client.
         self.disable_client_logging: bool = False

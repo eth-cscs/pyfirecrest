@@ -15,6 +15,7 @@ from firecrest.v2 import (  # noqa
 )
 from firecrest.FirecrestException import (  # noqa
     NotImplementedOnAPIversion,
+    TransferJobTimeoutException,
     UnexpectedStatusException,
 )
 from firecrest.tracing import correlation_id  # noqa
