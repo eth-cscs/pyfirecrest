@@ -511,6 +511,91 @@ def test_job_info(valid_credentials):
     assert '"name": "allocation"' in stdout
 
 
+def test_submit(valid_credentials, fc_server, tmp_path):
+    script = tmp_path / "script.sh"
+    script.write_text("#!/bin/sh\npwd")
+    fc_server.expect_oneshot_request(
+        "/compute/cluster/jobs",
+        method="POST",
+        json={
+            "job": {
+                "working_directory": "/path/to/dir",
+                "script": "#!/bin/sh\npwd",
+                "env": {"VAR": "value"},
+                "name": "myjob",
+                "standardInput": "/dev/null",
+                "standardOutput": "job.out",
+                "standardError": "job.err",
+                "constraints": "gpu",
+            }
+        },
+    ).respond_with_json({"jobId": "42"}, status=201)
+    args = valid_credentials + [
+        "submit",
+        "--system", "cluster",
+        "--working-dir", "/path/to/dir",
+        "-e", "VAR=value",
+        "--name", "myjob",
+        "--standard-input", "/dev/null",
+        "--standard-output", "job.out",
+        "--standard-error", "job.err",
+        "--constraints", "gpu",
+        str(script),
+    ]
+    result = runner.invoke(cli.app, args=args)
+    assert result.exit_code == 0
+    assert '"jobId": "42"' in common.clean_stdout(result.stdout)
+
+
+def test_submit_resources(valid_credentials, fc_server, tmp_path):
+    script = tmp_path / "script.sh"
+    script.write_text("#!/bin/sh\npwd")
+    fc_server.expect_oneshot_request(
+        "/compute/cluster/jobs",
+        method="POST",
+        json={
+            "job": {
+                "working_directory": "/path/to/dir",
+                "script": "#!/bin/sh\npwd",
+                "nodes": 2,
+                "tasksPerNode": 4,
+                "cpusPerTask": 8,
+                "memoryPerNode": 1024,
+                "timeLimit": 30,
+            }
+        },
+    ).respond_with_json({"jobId": "42"}, status=201)
+    args = [a for a in valid_credentials if "--api-version" not in a] + [
+        "--api-version=2.6.2",
+        "submit",
+        "--system", "cluster",
+        "--working-dir", "/path/to/dir",
+        "--nodes", "2",
+        "--tasks-per-node", "4",
+        "--cpus-per-task", "8",
+        "--memory-per-node", "1024",
+        "--time-limit", "30",
+        str(script),
+    ]
+    result = runner.invoke(cli.app, args=args)
+    assert result.exit_code == 0
+    assert '"jobId": "42"' in common.clean_stdout(result.stdout)
+
+
+def test_submit_resources_old_api(valid_credentials, tmp_path):
+    script = tmp_path / "script.sh"
+    script.write_text("#!/bin/sh\npwd")
+    args = valid_credentials + [
+        "submit",
+        "--system", "cluster",
+        "--working-dir", "/path/to/dir",
+        "--nodes", "2",
+        str(script),
+    ]
+    result = runner.invoke(cli.app, args=args)
+    assert result.exit_code == 1
+
+
 def test_job_metadata(valid_credentials):
     args = valid_credentials + [
         "job-metadata",

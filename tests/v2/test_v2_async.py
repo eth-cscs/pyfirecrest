@@ -1,8 +1,12 @@
 import json
 import pytest
+import time
 
 from context_v2 import (ApiKeyAuth,
                        AsyncFirecrest,
+                       AsyncExternalDownload,
+                       AsyncExternalUpload,
+                       TransferJobTimeoutException,
                        correlation_id,
                        NotImplementedOnAPIversion,
                        UnexpectedStatusException)
@@ -236,6 +240,36 @@ async def test_view(valid_client):
     assert resp == data["response"]["output"]
 
 
+@pytest.mark.asyncio
+async def test_view_size_and_offset(valid_client, fc_server):
+    data = read_json_file("v2/responses/view.json")
+    seen = []
+
+    def view_handler(request: Request):
+        seen.append(dict(request.args))
+        return Response(
+            json.dumps(data["response"]),
+            status=200,
+            content_type="application/json",
+        )
+
+    fc_server.expect_oneshot_request(
+        "/filesystem/cluster/ops/view", method="GET"
+    ).respond_with_handler(view_handler)
+    resp = await valid_client.view(
+        "cluster", "/home/user/file", size=100, offset=20
+    )
+    assert resp == data["response"]["output"]
+    assert seen == [{"path": "/home/user/file", "size": "100", "offset": "20"}]
+
+    # When not set, the parameters are left to the server's defaults
+    fc_server.expect_oneshot_request(
+        "/filesystem/cluster/ops/view", method="GET"
+    ).respond_with_handler(view_handler)
+    await valid_client.view("cluster", "/home/user/file")
+    assert seen[-1] == {"path": "/home/user/file"}
+
+
 
 @pytest.mark.asyncio
 async def test_stat(valid_client):
@@ -409,6 +443,124 @@ async def test_job_submit_reservation_old_api(valid_client):
 
 
 @pytest.mark.asyncio
+async def test_job_submit_optional_params(valid_client, fc_server):
+    data = read_json_file("v2/responses/job_submit.json")
+    fc_server.expect_oneshot_request(
+        "/compute/cluster/jobs",
+        method="POST",
+        json={
+            "job": {
+                "working_directory": "/path/to/dir",
+                "script": "...",
+                "env": ["VAR=value"],
+                "name": "myjob",
+                "standardInput": "/dev/null",
+                "standardOutput": "job.out",
+                "standardError": "job.err",
+                "constraints": "gpu",
+                "nodes": 2,
+                "tasksPerNode": 4,
+                "cpusPerTask": 8,
+                "memoryPerNode": 1024,
+                "timeLimit": 30,
+            }
+        },
+    ).respond_with_json(data["response"], status=data["status_code"])
+    resp = await valid_client.submit(
+        "cluster", "/path/to/dir",
+        script_str="...",
+        env_vars=["VAR=value"],
+        name="myjob",
+        standard_input="/dev/null",
+        standard_output="job.out",
+        standard_error="job.err",
+        constraints="gpu",
+        nodes=2,
+        tasks_per_node=4,
+        cpus_per_task=8,
+        memory_per_node=1024,
+        time_limit=30,
+    )
+    assert resp == data["response"]
+
+
+@pytest.mark.asyncio
+async def test_job_submit_job_description_old_api(valid_client, fc_server):
+    # These fields are not new in 2.6.2 and must not be version-gated
+    data = read_json_file("v2/responses/job_submit.json")
+    valid_client.set_api_version("2.6.1")
+    fc_server.expect_oneshot_request(
+        "/compute/cluster/jobs",
+        method="POST",
+        json={
+            "job": {
+                "working_directory": "/path/to/dir",
+                "script": "...",
+                "name": "myjob",
+                "standardInput": "/dev/null",
+                "standardOutput": "job.out",
+                "standardError": "job.err",
+                "constraints": "gpu",
+            }
+        },
+    ).respond_with_json(data["response"], status=data["status_code"])
+    resp = await valid_client.submit(
+        "cluster", "/path/to/dir",
+        script_str="...",
+        name="myjob",
+        standard_input="/dev/null",
+        standard_output="job.out",
+        standard_error="job.err",
+        constraints="gpu",
+    )
+    assert resp == data["response"]
+
+
+@pytest.mark.parametrize(
+    "arg",
+    ["nodes", "tasks_per_node", "cpus_per_task", "memory_per_node",
+     "time_limit"],
+)
+@pytest.mark.asyncio
+async def test_job_submit_resources_old_api(valid_client, arg):
+    valid_client.set_api_version("2.6.1")
+    with pytest.raises(NotImplementedOnAPIversion, match=arg):
+        await valid_client.submit("cluster", "/path/to/dir",
+                                  script_str="...", **{arg: 1})
+
+
+@pytest.mark.asyncio
+async def test_job_info_old_api(valid_client):
+    # The default arguments must work with any version of the API
+    data = read_json_file("v2/responses/job_info.json")
+    valid_client.set_api_version("2.2.6")
+    resp = await valid_client.job_info("cluster")
+    assert resp == data["response"]["jobs"]
+
+
+@pytest.mark.asyncio
+async def test_job_info_allusers_old_api(valid_client):
+    valid_client.set_api_version("2.2.6")
+    with pytest.raises(NotImplementedOnAPIversion):
+        await valid_client.job_info("cluster", allusers=True)
+
+
+@pytest.mark.asyncio
+async def test_cp_old_api(valid_client, fc_server):
+    valid_client.set_api_version("2.2.7")
+    fc_server.expect_oneshot_request(
+        "/filesystem/cluster/transfer/cp", method="POST"
+    ).respond_with_json({"transferJob": {"jobId": 1}}, status=201)
+    resp = await valid_client.cp("cluster", "/path/a", "/path/b",
+                                 blocking=False)
+    assert resp == {"transferJob": {"jobId": 1}}
+
+    with pytest.raises(NotImplementedOnAPIversion):
+        await valid_client.cp("cluster", "/path/a", "/path/b",
+                              dereference=True, blocking=False)
+
+
+@pytest.mark.asyncio
 async def test_job_submit_no_script(valid_client):
     with pytest.raises(ValueError) as excinfo:
         await valid_client.submit("cluster", "/path/to/dir")
@@ -438,7 +590,7 @@ def _version_header_client(httpserver, app_version):
 @pytest.mark.asyncio
 async def test_api_version_autodetect(httpserver):
     client = _version_header_client(httpserver, "2.6.1")
-    assert str(client._api_version) == "2.6.0"
+    assert str(client._api_version) == "2.6.2"
     await client.systems()
     assert str(client._api_version) == "2.6.1"
 
@@ -447,14 +599,14 @@ async def test_api_version_autodetect(httpserver):
 async def test_api_version_autodetect_invalid_version(httpserver):
     client = _version_header_client(httpserver, "2.x.x")
     await client.systems()
-    assert str(client._api_version) == "2.6.0"
+    assert str(client._api_version) == "2.6.2"
 
 
 @pytest.mark.asyncio
 async def test_api_version_autodetect_no_header(httpserver):
     client = _version_header_client(httpserver, None)
     await client.systems()
-    assert str(client._api_version) == "2.6.0"
+    assert str(client._api_version) == "2.6.2"
 
 
 @pytest.mark.asyncio
@@ -797,3 +949,179 @@ async def test_retry_small_upload_keeps_body(retry_client, fc_server, tmp_path):
     ).respond_with_handler(upload_handler)
     await retry_client.upload("cluster", local_file, "/home/user", "remote.txt")
     assert len(_hits(fc_server, "/filesystem/cluster/ops/upload", "POST")) == 2
+
+
+# The transfer job returned by the `transfer/*` endpoints when an `ops/*`
+# command times out and the client falls back to a job.
+_TRANSFER_JOB = {
+    "transferJob": {
+        "jobId": 27,
+        "system": "cluster",
+        "workingDirectory": "/home/user/.f7t",
+        "logs": {
+            "outputLog": "/home/user/.f7t/.f7t_file_handling_job_27.log",
+            "errorLog": "/home/user/.f7t/.f7t_file_handling_job_27_error.log",
+        },
+    }
+}
+
+
+def _expect_transfer(fc_server, path, method, status):
+    fc_server.expect_oneshot_request(path, method=method).respond_with_json(
+        _TRANSFER_JOB, status=status
+    )
+
+
+# 408 is the command timeout of API < 2.6.0, 504 the one of API >= 2.6.0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_status", [408, 504])
+async def test_compress_falls_back_to_job_on_timeout(
+    valid_client, fc_server, timeout_status
+):
+    _fail_once(fc_server, "/filesystem/cluster/ops/compress", "POST", timeout_status)
+    _expect_transfer(fc_server, "/filesystem/cluster/transfer/compress", "POST", 201)
+    await valid_client.compress(
+        "cluster", "/home/user/dir", "/home/user/dir.tar.gz", blocking=False
+    )
+    assert len(_hits(fc_server, "/filesystem/cluster/ops/compress", "POST")) == 1
+    assert len(_hits(fc_server, "/filesystem/cluster/transfer/compress", "POST")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_status", [408, 504])
+async def test_extract_falls_back_to_job_on_timeout(
+    valid_client, fc_server, timeout_status
+):
+    _fail_once(fc_server, "/filesystem/cluster/ops/extract", "POST", timeout_status)
+    _expect_transfer(fc_server, "/filesystem/cluster/transfer/extract", "POST", 201)
+    await valid_client.extract(
+        "cluster", "/home/user/dir.tar.gz", "/home/user/dir", blocking=False
+    )
+    assert len(_hits(fc_server, "/filesystem/cluster/ops/extract", "POST")) == 1
+    assert len(_hits(fc_server, "/filesystem/cluster/transfer/extract", "POST")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_status", [408, 504])
+async def test_rm_falls_back_to_job_on_timeout(
+    valid_client, fc_server, timeout_status
+):
+    _fail_once(fc_server, "/filesystem/cluster/ops/rm", "DELETE", timeout_status)
+    _expect_transfer(fc_server, "/filesystem/cluster/transfer/rm", "DELETE", 200)
+    resp = await valid_client.rm("cluster", "/home/user/file", blocking=False)
+    assert resp == _TRANSFER_JOB
+    assert len(_hits(fc_server, "/filesystem/cluster/ops/rm", "DELETE")) == 1
+    assert len(_hits(fc_server, "/filesystem/cluster/transfer/rm", "DELETE")) == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_other_error_is_raised(valid_client, fc_server):
+    _fail_once(fc_server, "/filesystem/cluster/ops/compress", "POST", 403)
+    with pytest.raises(UnexpectedStatusException) as excinfo:
+        await valid_client.compress(
+            "cluster", "/home/user/dir", "/home/user/dir.tar.gz", blocking=False
+        )
+
+    assert excinfo.value.responses[-1].status_code == 403
+    assert len(_hits(fc_server, "/filesystem/cluster/transfer/compress", "POST")) == 0
+
+
+# Timeouts of the external transfers (issue #226)
+_STAGE_JOB = {"transferJob": {"jobId": 27, "system": "cluster"}}
+
+
+def test_transfer_timeout_default_is_bounded(valid_client):
+    timeout = valid_client.transfer_timeout
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.connect is not None
+    assert timeout.read is not None
+    assert timeout.write is not None
+
+
+@pytest.mark.asyncio
+async def test_upload_to_stage_uses_transfer_timeout(
+    valid_client, fc_server, tmp_path
+):
+    local_file = tmp_path / "local.bin"
+    local_file.write_bytes(b"a" * 10)
+    fc_server.expect_request("/s3/part", method="PUT").respond_with_data(
+        "", headers={"ETag": "tag"}
+    )
+    fc_server.expect_request("/s3/complete", method="POST").respond_with_data("")
+
+    seen = []
+    session = valid_client._session
+    for name in ("put", "post"):
+        def spy(*args, _orig=getattr(session, name), _name=name, **kwargs):
+            seen.append((_name, kwargs.get("timeout", "unset")))
+            return _orig(*args, **kwargs)
+
+        setattr(session, name, spy)
+
+    valid_client.transfer_timeout = httpx.Timeout(7.0)
+    upload = AsyncExternalUpload(
+        valid_client,
+        {
+            **_STAGE_JOB,
+            "partsUploadUrls": [
+                fc_server.url_for("/s3/part"),
+                fc_server.url_for("/s3/part"),
+            ],
+            "maxPartSize": 5,
+            "completeMultipartUploadUrl": fc_server.url_for("/s3/complete"),
+        },
+        local_file
+    )
+    await upload.upload_file_to_stage()
+
+    assert seen == [
+        ("put", httpx.Timeout(7.0)),
+        ("put", httpx.Timeout(7.0)),
+        ("post", httpx.Timeout(7.0)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_download_from_stage_times_out_when_stalled(
+    valid_client, fc_server, tmp_path
+):
+    def stalled_handler(request: Request):
+        time.sleep(1)
+        return Response("data")
+
+    fc_server.expect_request("/s3/download").respond_with_handler(
+        stalled_handler
+    )
+    valid_client.transfer_timeout = 0.2
+    download = AsyncExternalDownload(
+        valid_client,
+        {**_STAGE_JOB, "downloadUrl": fc_server.url_for("/s3/download")},
+        tmp_path / "downloaded.bin"
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        await download.download_file_from_stage()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_streamer_job_to_listen_timeout(
+    valid_client, monkeypatch
+):
+    async def job_info(system_name, jobid):
+        return [{"status": {"state": "PENDING"}}]
+
+    monkeypatch.setattr(valid_client, "job_info", job_info)
+    download = AsyncExternalDownload(valid_client, _STAGE_JOB, "unused")
+    with pytest.raises(TransferJobTimeoutException):
+        await download.wait_for_streamer_job_to_listen(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_streamer_job_to_listen_running(
+    valid_client, monkeypatch
+):
+    async def job_info(system_name, jobid):
+        return [{"status": {"state": "RUNNING"}}]
+
+    monkeypatch.setattr(valid_client, "job_info", job_info)
+    download = AsyncExternalDownload(valid_client, _STAGE_JOB, "unused")
+    await download.wait_for_streamer_job_to_listen(timeout=1)

@@ -20,7 +20,7 @@ import uuid
 
 from packaging.version import InvalidVersion, Version, parse
 from streamer import streamer_client as cli
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional, Union
 
 import firecrest.types as t
 
@@ -101,7 +101,16 @@ class ExternalTransfer:
                 timeout=timeout
             )
 
-    def wait_for_streamer_job_to_listen(self):
+    def wait_for_streamer_job_to_listen(self, timeout=None):
+        """Wait for the transfer job of a `streamer` transfer to start
+        running, i.e. to be ready to accept connections.
+
+        :param timeout: the maximum time to wait for the job to start
+                        running in seconds. If the timeout is set and
+                        the job is not running by then, a
+                        `TransferJobTimeoutException` will be raised.
+                        By default there is no limit.
+        """
         job_id = self._transfer_info.get("transferJob", {}).get("jobId")
         if job_id is None:
             raise MultipartUploadException(
@@ -117,9 +126,35 @@ class ExternalTransfer:
             )
 
         with ensure_correlation_id(self._correlation_id):
-            self._wait_for_streamer_job_to_listen(system_name, job_id)
+            self._wait_for_streamer_job_to_listen(
+                system_name,
+                job_id,
+                timeout=timeout
+            )
 
-    def _wait_for_streamer_job_to_listen(self, system_name, job_id):
+    def _wait_for_streamer_job_to_listen(
+        self,
+        system_name,
+        job_id,
+        timeout=None
+    ):
+        timeout_time = (
+            time.time() + timeout
+            if timeout is not None else None
+        )
+
+        def check_timeout(sleep_time):
+            if (
+                timeout_time is not None and
+                time.time() + sleep_time > timeout_time
+            ):
+                self._client.log(
+                    logging.DEBUG,
+                    f"Job {job_id} did not start running in {timeout} "
+                    f"seconds"
+                )
+                raise TransferJobTimeoutException(self._transfer_info)
+
         for i in sleep_generator():
             try:
                 job = self._client.job_info(system_name, job_id)
@@ -133,6 +168,7 @@ class ExternalTransfer:
                         f"Job {job_id} information is not yet available, will "
                         f"sleep for {i} seconds."
                     )
+                    check_timeout(i)
                     time.sleep(i)
                     continue
                 else:
@@ -160,6 +196,7 @@ class ExternalTransfer:
                 logging.DEBUG,
                 f"Job {job_id} state is {state}. Will sleep for {i} seconds."
             )
+            check_timeout(i)
             time.sleep(i)
 
 
@@ -297,7 +334,7 @@ class ExternalUpload(ExternalTransfer):
                 resp = self._client._session.put(
                     url=url,
                     content=chunk_reader(f, self.chunk_size),
-                    timeout=None,
+                    timeout=self._client.transfer_timeout,
                     headers={
                         "Content-Length": str(content_length)
                     }
@@ -307,7 +344,7 @@ class ExternalUpload(ExternalTransfer):
             resp = self._client._session.put(
                 url=url,
                 content=chunk_reader(self._local_file, self.chunk_size),
-                timeout=None,
+                timeout=self._client.transfer_timeout,
                 headers={
                     "Content-Length": str(content_length)
                 }
@@ -354,7 +391,8 @@ class ExternalUpload(ExternalTransfer):
         )
         resp = self._client._session.post(
             url=url,
-            data=checksum
+            data=checksum,
+            timeout=self._client.transfer_timeout
         )
         if resp.status_code >= 400:
             raise MultipartUploadException(
@@ -459,7 +497,8 @@ class ExternalDownload(ExternalTransfer):
 
         with self._client._session.stream(
             "GET",
-            download_url
+            download_url,
+            timeout=self._client.transfer_timeout
         ) as resp:
             resp.raise_for_status()
 
@@ -543,6 +582,13 @@ class Firecrest:
 
     TOO_MANY_REQUESTS_CODE = 429
     MAX_DIRECT_UPLOAD_SIZE = 1048576
+
+    def _require_version(self, min_version: str, feature: str) -> None:
+        if self._api_version < parse(min_version):
+            raise NotImplementedOnAPIversion(
+                f"{feature} is not available for version "
+                f"<{min_version} of the API."
+            )
 
     def _retry_requests(method, idempotent_default):
         """Decorator of the request wrappers. The request is repeated
@@ -676,6 +722,21 @@ class Firecrest:
         # type is Any because of some incompatibility between httpx and
         # requests library
 
+        #: The timeout of the requests that transfer file data to and from
+        #: the staging area (S3) in external transfers: the upload of each
+        #: part, the request that completes a multipart upload and the
+        #: download from the stage. :attr:`timeout` does not apply to
+        #: these requests.
+        #:
+        #: The default allows 30 seconds to connect and 5 minutes of
+        #: inactivity while sending or receiving data, so a slow transfer
+        #: that keeps progressing succeeds, while a stalled one raises a
+        #: `httpx.TimeoutException`. It can be a float, a tuple or a
+        #: `httpx.Timeout`; set it to `None` to disable the timeout.
+        self.transfer_timeout: Any = httpx.Timeout(
+            connect=30.0, read=300.0, write=300.0, pool=None
+        )
+
         #: Disable all logging from the client.
         self.disable_client_logging: bool = False
         #: The :class:`firecrest.v2.RetryPolicy` of the client: a table of
@@ -696,7 +757,7 @@ class Firecrest:
         self.request_stats: RequestStats = (
             request_stats if request_stats is not None else RequestStats()
         )
-        self._api_version: Version = parse("2.6.0")
+        self._api_version: Version = parse("2.6.2")
         # Set to `True` when the user sets the version explicitly, in which
         # case the version detected from the response headers is ignored
         self._api_version_explicit: bool = False
@@ -705,7 +766,7 @@ class Firecrest:
 
     def set_api_version(self, api_version: str) -> None:
         """Set the version of the api of firecrest. By default it will be
-        assumed that you are using version 2.5.4 or compatible, until the
+        assumed that you are using version 2.6.2 or compatible, until the
         version is detected from the `f7t-appversion` header of the
         responses. Calling this method disables the automatic detection of
         the version from the response headers. The version is parsed by the
@@ -1179,17 +1240,37 @@ class Firecrest:
         self,
         system_name: str,
         path: str,
+        size: Optional[int] = None,
+        offset: Optional[int] = None,
     ) -> str:
         """
-        View full file content (up to 5MB files)
+        View the content of a file, or a part of it.
+
+        The server reads at most ``max_ops_file_size`` bytes, a limit
+        configured per system (5 MB in the default configuration). Requests
+        for a bigger ``size`` are rejected. In versions of the API older than
+        2.6.2 the default ``size`` is 5 MB regardless of the limit, so on a
+        system with a smaller limit ``size`` has to be set explicitly.
 
         :param system_name: the system name where the filesystem belongs to
         :param path: the absolute target path of the file
+        :param size: the number of bytes to read, from the start of the file
+                     or from ``offset``. Defaults to the system's
+                     ``max_ops_file_size``.
+        :param offset: the position in the file, in bytes, where the read
+                       starts. Defaults to 0.
         :calls: GET `/filesystem/{system_name}/ops/view`
         """
+        params: dict[str, Any] = {"path": path}
+        if size is not None:
+            params["size"] = size
+
+        if offset is not None:
+            params["offset"] = offset
+
         resp = self._get_request(
             endpoint=f"/filesystem/{system_name}/ops/view",
-            params={"path": path}
+            params=params
         )
         return self._check_response(resp, 200)["output"]
 
@@ -1454,7 +1535,8 @@ class Firecrest:
             self._check_response(resp, 204)
             return None
         except FirecrestException as e:
-            if e.responses[-1].status_code == 408:
+            # Command timeout: 408 for API < 2.6.0, 504 from 2.6.0 on
+            if e.responses[-1].status_code in (408, 504):
                 # Operation took too long, will run it as a transfer job
                 self.log(
                     logging.INFO,
@@ -1520,7 +1602,8 @@ class Firecrest:
             self._check_response(resp, 204)
             return None
         except FirecrestException as e:
-            if e.responses[-1].status_code == 408:
+            # Command timeout: 408 for API < 2.6.0, 504 from 2.6.0 on
+            if e.responses[-1].status_code in (408, 504):
                 # Operation took too long, will run it as a transfer job
                 self.log(
                     logging.INFO,
@@ -1709,11 +1792,9 @@ class Firecrest:
         :param timeout: the maximum time to wait for the job to complete
         :calls: POST `/filesystem/{system_name}/transfer/cp`
         """
-        if self._api_version < parse("2.2.8") and dereference:
-            raise NotImplementedOnAPIversion(
-                "cp dereferencing is not available for "
-                "version <2.2.8 of the API."
-            )
+        if dereference:
+            self._require_version("2.2.8", "cp dereferencing")
+
         data: dict[str, Any] = {
             "sourcePath": source_path,
             "targetPath": target_path,
@@ -1773,7 +1854,8 @@ class Firecrest:
             self._check_response(resp, 204)
             return None
         except FirecrestException as e:
-            if e.responses[-1].status_code == 408:
+            # Command timeout: 408 for API < 2.6.0, 504 from 2.6.0 on
+            if e.responses[-1].status_code in (408, 504):
                 self.log(
                     logging.DEBUG,
                     f"The command for the deletion of file {path} "
@@ -2189,10 +2271,20 @@ class Firecrest:
         script_str: Optional[str] = None,
         script_local_path: Optional[str] = None,
         script_remote_path: Optional[str] = None,
-        env_vars: Optional[dict[str, str]] = None,
+        env_vars: Optional[Union[dict[str, str], list[str]]] = None,
         account: Optional[str] = None,
         partition: Optional[str] = None,
-        reservation: Optional[str] = None
+        reservation: Optional[str] = None,
+        name: Optional[str] = None,
+        standard_input: Optional[str] = None,
+        standard_output: Optional[str] = None,
+        standard_error: Optional[str] = None,
+        constraints: Optional[str] = None,
+        nodes: Optional[int] = None,
+        tasks_per_node: Optional[int] = None,
+        cpus_per_task: Optional[int] = None,
+        memory_per_node: Optional[int] = None,
+        time_limit: Optional[int] = None,
     ) -> dict:
         """Submit a job.
 
@@ -2203,10 +2295,25 @@ class Firecrest:
         :param script_remote_path: path to the job script on the remote
                                    filesystem
         :param env_vars: environment variables to be set before running the
-                         job
+                         job, either as a dictionary or as a list of
+                         `NAME=value` strings
         :param account: the account to be used for the job
         :param partition: the partition to be used for the job
         :param reservation: the reservation to be used for the job
+        :param name: the name of the job
+        :param standard_input: path of the file used as standard input
+        :param standard_output: path of the file for standard output
+        :param standard_error: path of the file for standard error
+        :param constraints: node constraints (e.g. features) for the job
+        :param nodes: number of nodes (API version >=2.6.2)
+        :param tasks_per_node: number of tasks per node (API version
+                               >=2.6.2). On PBS it requires `nodes`.
+        :param cpus_per_task: number of CPUs per task (API version >=2.6.2).
+                              On PBS it requires `nodes`.
+        :param memory_per_node: memory per node in MiB (API version
+                                >=2.6.2). On PBS it requires `nodes`.
+        :param time_limit: wall time limit of the job in minutes (API
+                           version >=2.6.2)
         :calls: POST `/compute/{system_name}/jobs`
         """
 
@@ -2229,11 +2336,9 @@ class Firecrest:
             }
         }
         if script_remote_path:
-            if self._api_version < parse("2.2.6"):
-                raise NotImplementedOnAPIversion(
-                    "submitting a job from a remote script path is not "
-                    "supported in API version <2.2.6."
-                )
+            self._require_version(
+                "2.2.6", "submitting a job from a remote script path"
+            )
 
             if not script_remote_path.startswith("/"):
                 raise ValueError(
@@ -2257,31 +2362,40 @@ class Firecrest:
             data["job"]["env"] = env_vars
 
         if account:
-            if self._api_version < parse("2.2.6"):
-                raise NotImplementedOnAPIversion(
-                    "account information is not available for "
-                    "version <2.2.6 of the API."
-                )
-
+            self._require_version("2.2.6", "account information")
             data["job"]["account"] = account
 
         if partition is not None:
-            if self._api_version < parse("2.5.4"):
-                raise NotImplementedOnAPIversion(
-                    "partition override is not available for "
-                    "version <2.5.4 of the API."
-                )
-
+            self._require_version("2.5.4", "partition override")
             data["job"]["partition"] = partition
 
         if reservation is not None:
-            if self._api_version < parse("2.5.4"):
-                raise NotImplementedOnAPIversion(
-                    "reservation override is not available for "
-                    "version <2.5.4 of the API."
-                )
-
+            self._require_version("2.5.4", "reservation override")
             data["job"]["reservation"] = reservation
+
+        # Accepted by every version of the API that the client supports
+        job_params = {
+            "name": name,
+            "standardInput": standard_input,
+            "standardOutput": standard_output,
+            "standardError": standard_error,
+            "constraints": constraints,
+        }
+        for key, value in job_params.items():
+            if value is not None:
+                data["job"][key] = value
+
+        resource_params = [
+            ("nodes", "nodes", nodes),
+            ("tasks_per_node", "tasksPerNode", tasks_per_node),
+            ("cpus_per_task", "cpusPerTask", cpus_per_task),
+            ("memory_per_node", "memoryPerNode", memory_per_node),
+            ("time_limit", "timeLimit", time_limit),
+        ]
+        for arg, field, amount in resource_params:
+            if amount is not None:
+                self._require_version("2.6.2", f"The `{arg}` parameter")
+                data["job"][field] = amount
 
         resp = self._post_request(
             endpoint=f"/compute/{system_name}/jobs",
@@ -2323,29 +2437,17 @@ class Firecrest:
         url = f"/compute/{system_name}/jobs"
         url = f"{url}/{jobid}" if jobid else url
 
-        if self._api_version < parse("2.2.7") and allusers:
-            raise NotImplementedOnAPIversion(
-                "The `allusers` parameter is not available for "
-                "version <2.2.7 of the API."
-            )
+        if allusers:
+            self._require_version("2.2.7", "The `allusers` parameter")
 
-        if self._api_version < parse("2.4.2") and account:
-            raise NotImplementedOnAPIversion(
-                "The `account` parameter is not available for "
-                "version <2.4.2 of the API."
-            )
+        if account is not None:
+            self._require_version("2.4.2", "The `account` parameter")
 
-        if self._api_version < parse("2.6.0") and name:
-            raise NotImplementedOnAPIversion(
-                "The `name` parameter is not available for "
-                "version <2.6.0 of the API."
-            )
+        if name is not None:
+            self._require_version("2.6.0", "The `name` parameter")
 
-        if self._api_version < parse("2.6.0") and time_window:
-            raise NotImplementedOnAPIversion(
-                "The `time_window` parameter is not available for "
-                "version <2.6.0 of the API."
-            )
+        if time_window is not None:
+            self._require_version("2.6.0", "The `time_window` parameter")
 
         resp = self._get_request(
             endpoint=url,
