@@ -293,4 +293,14 @@ or do it in steps:
 .. note::
 
     If you are using the asynchronous version of the client, you simply need the ``await`` keyword in front of the ``upload``, ``download``, ``download_file_from_stage``, ``upload_file_to_stage`` and ``wait_for_transfer_job`` functions.
+
+The requests that move the file data to and from the staging area (``upload_file_to_stage`` and ``download_file_from_stage``) do not use ``client.timeout``, but ``client.transfer_timeout``.
+By default it allows 30 seconds to connect and 5 minutes of inactivity while sending or receiving data, so a slow transfer that keeps progressing will succeed, while a stalled one will raise an ``httpx.TimeoutException``.
+You can change it, or set it to ``None`` to disable it:
+
+.. code-block:: Python
+
+    import httpx
+
+    client.transfer_timeout = httpx.Timeout(connect=30, read=600, write=600, pool=None)
     Check the Reference section to find out which functions are asynchronous in the async client.

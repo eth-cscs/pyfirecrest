@@ -1,8 +1,12 @@
 import json
 import pytest
+import time
 
 from context_v2 import (ApiKeyAuth,
                        Firecrest,
+                       ExternalDownload,
+                       ExternalUpload,
+                       TransferJobTimeoutException,
                        correlation_id,
                        NotImplementedOnAPIversion,
                        UnexpectedStatusException)
@@ -952,3 +956,101 @@ def test_compress_other_error_is_raised(valid_client, fc_server):
 
     assert excinfo.value.responses[-1].status_code == 403
     assert len(_hits(fc_server, "/filesystem/cluster/transfer/compress", "POST")) == 0
+
+
+# Timeouts of the external transfers (issue #226)
+_STAGE_JOB = {"transferJob": {"jobId": 27, "system": "cluster"}}
+
+
+def test_transfer_timeout_default_is_bounded(valid_client):
+    timeout = valid_client.transfer_timeout
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.connect is not None
+    assert timeout.read is not None
+    assert timeout.write is not None
+
+
+def test_upload_to_stage_uses_transfer_timeout(
+    valid_client, fc_server, tmp_path
+):
+    local_file = tmp_path / "local.bin"
+    local_file.write_bytes(b"a" * 10)
+    fc_server.expect_request("/s3/part", method="PUT").respond_with_data(
+        "", headers={"ETag": "tag"}
+    )
+    fc_server.expect_request("/s3/complete", method="POST").respond_with_data("")
+
+    seen = []
+    session = valid_client._session
+    for name in ("put", "post"):
+        def spy(*args, _orig=getattr(session, name), _name=name, **kwargs):
+            seen.append((_name, kwargs.get("timeout", "unset")))
+            return _orig(*args, **kwargs)
+
+        setattr(session, name, spy)
+
+    valid_client.transfer_timeout = httpx.Timeout(7.0)
+    upload = ExternalUpload(
+        valid_client,
+        {
+            **_STAGE_JOB,
+            "partsUploadUrls": [
+                fc_server.url_for("/s3/part"),
+                fc_server.url_for("/s3/part"),
+            ],
+            "maxPartSize": 5,
+            "completeMultipartUploadUrl": fc_server.url_for("/s3/complete"),
+        },
+        local_file,
+        file_size=10
+    )
+    upload.upload_file_to_stage()
+
+    assert seen == [
+        ("put", httpx.Timeout(7.0)),
+        ("put", httpx.Timeout(7.0)),
+        ("post", httpx.Timeout(7.0)),
+    ]
+
+
+def test_download_from_stage_times_out_when_stalled(
+    valid_client, fc_server, tmp_path
+):
+    def stalled_handler(request: Request):
+        time.sleep(1)
+        return Response("data")
+
+    fc_server.expect_request("/s3/download").respond_with_handler(
+        stalled_handler
+    )
+    valid_client.transfer_timeout = 0.2
+    download = ExternalDownload(
+        valid_client,
+        {**_STAGE_JOB, "downloadUrl": fc_server.url_for("/s3/download")},
+        tmp_path / "downloaded.bin"
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        download.download_file_from_stage()
+
+
+def test_wait_for_streamer_job_to_listen_timeout(
+    valid_client, monkeypatch
+):
+    def job_info(system_name, jobid):
+        return [{"status": {"state": "PENDING"}}]
+
+    monkeypatch.setattr(valid_client, "job_info", job_info)
+    download = ExternalDownload(valid_client, _STAGE_JOB, "unused")
+    with pytest.raises(TransferJobTimeoutException):
+        download.wait_for_streamer_job_to_listen(timeout=1)
+
+
+def test_wait_for_streamer_job_to_listen_running(
+    valid_client, monkeypatch
+):
+    def job_info(system_name, jobid):
+        return [{"status": {"state": "RUNNING"}}]
+
+    monkeypatch.setattr(valid_client, "job_info", job_info)
+    download = ExternalDownload(valid_client, _STAGE_JOB, "unused")
+    download.wait_for_streamer_job_to_listen(timeout=1)
