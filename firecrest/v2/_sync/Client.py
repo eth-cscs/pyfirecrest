@@ -590,7 +590,7 @@ class Firecrest:
                 f"<{min_version} of the API."
             )
 
-    def _retry_requests(method, idempotent_default):
+    def _retry_requests(idempotent_default):
         """Decorator of the request wrappers. The request is repeated
         according to :attr:`retry_policy`: after every attempt the policy is
         asked whether the response (or the transport error) should be
@@ -601,8 +601,9 @@ class Firecrest:
         ``idempotent_default``) that is consumed here, not passed to the
         wrapped function, and tells the policy whether the request is safe
         to repeat. The number of retries that were performed is stored in
-        ``response.extensions["firecrest_retries"]``. Every attempt is
-        recorded in :attr:`request_stats` with the given HTTP ``method``.
+        ``response.extensions["firecrest_retries"]``. The wrapped function
+        receives the number of the ``attempt`` (``0`` for the first one), to
+        record it in :attr:`request_stats`.
         """
         def decorator(func):
             @functools.wraps(func)
@@ -613,22 +614,11 @@ class Firecrest:
                 policy = client.retry_policy
                 retries: Dict[RuleKey, int] = {}
                 while True:
-                    attempt = sum(retries.values())
-                    started = time.time()
-                    clock = time.perf_counter()
                     try:
-                        resp = func(*args, **kwargs)
-                    except Exception as exc:
-                        client.request_stats.add(
-                            method,
-                            endpoint,
-                            params=kwargs.get("params"),
-                            attempt=attempt,
-                            timestamp=started,
-                            duration=time.perf_counter() - clock,
-                            exc=exc,
-                            correlation_id=current_correlation_id.get(),
+                        resp = func(
+                            *args, attempt=sum(retries.values()), **kwargs
                         )
+                    except Exception as exc:
                         match = policy.match(idempotent, exc=exc)
                         if match is None:
                             raise
@@ -656,15 +646,6 @@ class Firecrest:
                         retries[key] = done + 1
                         continue
 
-                    client.request_stats.add(
-                        method,
-                        endpoint,
-                        params=kwargs.get("params"),
-                        attempt=attempt,
-                        timestamp=started,
-                        duration=time.perf_counter() - clock,
-                        response=resp,
-                    )
                     match = policy.match(idempotent, response=resp)
                     if match is None:
                         break
@@ -868,12 +849,13 @@ class Firecrest:
 
         return headers
 
-    @_retry_requests("GET", idempotent_default=True)  # type: ignore
+    @_retry_requests(idempotent_default=True)  # type: ignore
     def _get_request(
         self,
         endpoint,
         additional_headers=None,
-        params=None
+        params=None,
+        attempt=0
     ) -> httpx.Response:
         url = f"{self._firecrest_url}{endpoint}"
         headers = self._tracing_headers()
@@ -893,16 +875,22 @@ class Firecrest:
             f"X-Correlation-ID: {headers.get('X-Correlation-ID')})"
         )
         with time_block(f"GET request to {endpoint}", logger):
-            resp = self._session.get(
-                url=url, headers=headers, params=params, timeout=self.timeout
-            )
+            with self.request_stats.track(
+                "GET", endpoint, params=params, headers=headers,
+                attempt=attempt
+            ) as tracked:
+                resp = self._session.get(
+                    url=url, headers=headers, params=params, timeout=self.timeout
+                )
+                tracked.response = resp
 
         self._update_api_version_from_response(resp)
         return resp
 
-    @_retry_requests("POST", idempotent_default=False)  # type: ignore
+    @_retry_requests(idempotent_default=False)  # type: ignore
     def _post_request(
-        self, endpoint, additional_headers=None, params=None, data=None, files=None, json_data=None
+        self, endpoint, additional_headers=None, params=None, data=None, files=None, json_data=None,
+        attempt=0
     ) -> httpx.Response:
         url = f"{self._firecrest_url}{endpoint}"
         headers = self._tracing_headers()
@@ -917,22 +905,28 @@ class Firecrest:
             f"X-Correlation-ID: {headers.get('X-Correlation-ID')})"
         )
         with time_block(f"POST request to {endpoint}", logger):
-            resp = self._session.post(
-                url=url,
-                headers=headers,
-                params=params,
-                data=data,
-                files=files,
-                timeout=self.timeout,
-                json=json_data
-            )
+            with self.request_stats.track(
+                "POST", endpoint, params=params, headers=headers,
+                attempt=attempt
+            ) as tracked:
+                resp = self._session.post(
+                    url=url,
+                    headers=headers,
+                    params=params,
+                    data=data,
+                    files=files,
+                    timeout=self.timeout,
+                    json=json_data
+                )
+                tracked.response = resp
 
         self._update_api_version_from_response(resp)
         return resp
 
-    @_retry_requests("PUT", idempotent_default=False)  # type: ignore
+    @_retry_requests(idempotent_default=False)  # type: ignore
     def _put_request(
-        self, endpoint, additional_headers=None, data=None, json_data=None
+        self, endpoint, additional_headers=None, data=None, json_data=None,
+        attempt=0
     ) -> httpx.Response:
         url = f"{self._firecrest_url}{endpoint}"
         headers = self._tracing_headers()
@@ -947,16 +941,22 @@ class Firecrest:
             f"X-Correlation-ID: {headers.get('X-Correlation-ID')})"
         )
         with time_block(f"PUT request to {endpoint}", logger):
-            resp = self._session.put(
-                url=url, headers=headers, data=data, timeout=self.timeout, json=json_data
-            )
+            with self.request_stats.track(
+                "PUT", endpoint, headers=headers,
+                attempt=attempt
+            ) as tracked:
+                resp = self._session.put(
+                    url=url, headers=headers, data=data, timeout=self.timeout, json=json_data
+                )
+                tracked.response = resp
 
         self._update_api_version_from_response(resp)
         return resp
 
-    @_retry_requests("DELETE", idempotent_default=False)  # type: ignore
+    @_retry_requests(idempotent_default=False)  # type: ignore
     def _delete_request(
-        self, endpoint, additional_headers=None, params=None, data=None
+        self, endpoint, additional_headers=None, params=None, data=None,
+        attempt=0
     ) -> httpx.Response:
         url = f"{self._firecrest_url}{endpoint}"
         headers = self._tracing_headers()
@@ -971,17 +971,22 @@ class Firecrest:
             f"X-Correlation-ID: {headers.get('X-Correlation-ID')})"
         )
         with time_block(f"DELETE request to {endpoint}", logger):
-            # httpx doesn't support data in the `delete` method so we will
-            # have to use the generic `request` method
-            # https://www.python-httpx.org/compatibility/#request-body-on-http-methods
-            resp = self._session.request(
-                method="DELETE",
-                url=url,
-                headers=headers,
-                params=params,
-                data=data,
-                timeout=self.timeout,
-            )
+            with self.request_stats.track(
+                "DELETE", endpoint, params=params, headers=headers,
+                attempt=attempt
+            ) as tracked:
+                # httpx doesn't support data in the `delete` method so we will
+                # have to use the generic `request` method
+                # https://www.python-httpx.org/compatibility/#request-body-on-http-methods
+                resp = self._session.request(
+                    method="DELETE",
+                    url=url,
+                    headers=headers,
+                    params=params,
+                    data=data,
+                    timeout=self.timeout,
+                )
+                tracked.response = resp
 
         self._update_api_version_from_response(resp)
         return resp

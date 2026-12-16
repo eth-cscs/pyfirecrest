@@ -1,3 +1,7 @@
+import asyncio
+import logging
+import time
+
 import httpx
 import pytest
 
@@ -99,6 +103,24 @@ def test_stats_disabled_and_listeners():
     stats.listeners.append(seen.append)
     stats.record(_record())
     assert seen == [_record()]
+
+
+def _failing_listener(record):
+    raise RuntimeError("broken listener")
+
+
+def test_failing_listener_is_logged_and_ignored(caplog):
+    stats = RequestStats()
+    seen = []
+    stats.listeners.extend([_failing_listener, seen.append])
+    with caplog.at_level(logging.ERROR, logger="firecrest.v2.stats"):
+        stats.record(_record())
+
+    assert stats.total == 1
+    # The remaining listeners are still notified
+    assert seen == [_record()]
+    assert "GET /status/systems" in caplog.text
+    assert "broken listener" in caplog.text
 
 
 def test_add_builds_record_from_response_and_exception():
@@ -210,6 +232,207 @@ def test_client_records_transport_errors():
     assert stats.failed == 1
     assert stats.by_status == {"ConnectError": 1}
     assert stats.records[0].status_code is None
+    assert stats.records[0].request_id is not None
+
+
+def _retry_once_policy():
+    return RetryPolicy(rules={
+        httpx.ConnectError: RetryRule(
+            max_retries=1, backoff_factor=0, jitter=False
+        )
+    })
+
+
+def _fail_then_create_job():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ConnectError("boom", request=request)
+
+        return httpx.Response(201, json={"jobId": 42})
+
+    return httpx.MockTransport(handler)
+
+
+def test_failing_listener_does_not_affect_requests():
+    client = Firecrest(
+        "http://x", ValidAuthorization(), retry_policy=_retry_once_policy()
+    )
+    client._session = httpx.Client(transport=_fail_then_create_job())
+    client.request_stats.listeners.append(_failing_listener)
+
+    # The transport error is retried and the job ID reaches the caller
+    job = client.submit("cluster", "/home/user", script_str="#!/bin/bash")
+    assert job["jobId"] == 42
+    assert client.request_stats.by_status == {"ConnectError": 1, 201: 1}
+
+
+@pytest.mark.asyncio
+async def test_async_failing_listener_does_not_affect_requests():
+    client = AsyncFirecrest(
+        "http://x", ValidAuthorization(), retry_policy=_retry_once_policy()
+    )
+    client._session = httpx.AsyncClient(transport=_fail_then_create_job())
+    client.request_stats.listeners.append(_failing_listener)
+
+    job = await client.submit("cluster", "/home/user", script_str="#!/bin/bash")
+    assert job["jobId"] == 42
+    assert client.request_stats.by_status == {"ConnectError": 1, 201: 1}
+
+
+class FailingAuthorization:
+    def get_access_token(self):
+        raise ValueError("no token")
+
+
+class SlowAuthorization:
+    def get_access_token(self):
+        time.sleep(0.2)
+        return "VALID_TOKEN"
+
+
+def _ok_transport():
+    return httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"systems": [], "jobs": []})
+    )
+
+
+def _mock_client(authorization):
+    client = Firecrest("http://x", authorization)
+    client._session = httpx.Client(transport=_ok_transport())
+    return client
+
+
+def _mock_async_client(authorization):
+    client = AsyncFirecrest("http://x", authorization)
+    client._session = httpx.AsyncClient(transport=_ok_transport())
+    return client
+
+
+def test_unsent_requests_are_not_recorded():
+    client = _mock_client(FailingAuthorization())
+    with pytest.raises(ValueError):
+        client.systems()
+
+    assert client.request_stats.total == 0
+
+    client = _mock_client(ValidAuthorization())
+    client.close_session()
+    with pytest.raises(RuntimeError):
+        client.systems()
+
+    assert client.request_stats.total == 0
+
+
+@pytest.mark.asyncio
+async def test_async_unsent_requests_are_not_recorded():
+    client = _mock_async_client(FailingAuthorization())
+    with pytest.raises(ValueError):
+        await client.systems()
+
+    assert client.request_stats.total == 0
+
+
+def test_duration_excludes_authorization():
+    client = _mock_client(SlowAuthorization())
+    client.systems()
+    assert client.request_stats.records[0].duration < 0.2
+
+
+@pytest.mark.asyncio
+async def test_async_duration_excludes_authorization():
+    client = _mock_async_client(SlowAuthorization())
+    await client.systems()
+    assert client.request_stats.records[0].duration < 0.2
+
+
+def test_client_records_interrupted_requests():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        raise KeyboardInterrupt
+
+    client = Firecrest("http://x", ValidAuthorization())
+    client._session = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(KeyboardInterrupt):
+        client.systems()
+
+    assert len(calls) == 1
+    assert client.request_stats.by_status == {"KeyboardInterrupt": 1}
+
+
+@pytest.mark.asyncio
+async def test_async_client_records_cancelled_requests():
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        await asyncio.sleep(10)
+
+    client = AsyncFirecrest("http://x", ValidAuthorization())
+    client._session = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(client.systems(), timeout=0.1)
+
+    # The cancelled request is recorded and not retried
+    assert len(calls) == 1
+    stats = client.request_stats
+    assert stats.total == 1
+    assert stats.failed == 1
+    assert stats.by_status == {"CancelledError": 1}
+    record = stats.records[0]
+    assert record.status_code is None
+    assert record.request_id == calls[0].headers["X-Request-ID"]
+    assert record.correlation_id == calls[0].headers["X-Correlation-ID"]
+
+
+def test_job_requests_are_grouped_by_endpoint():
+    client = _mock_client(ValidAuthorization())
+    for job_id in range(3):
+        client.job_info("cluster", str(job_id))
+        client.job_metadata("cluster", str(job_id))
+
+    stats = client.request_stats
+    assert stats.by_endpoint == {
+        "GET /compute/cluster/jobs/{jobid}": 3,
+        "GET /compute/cluster/jobs/{jobid}/metadata": 3,
+    }
+    # The records keep the actual path
+    assert stats.records[0].endpoint == "/compute/cluster/jobs/0"
+    assert _record(endpoint="/compute/c/jobs").key == "GET /compute/c/jobs"
+
+
+@pytest.mark.asyncio
+async def test_async_client_records_retries(async_client, fc_server):
+    async_client.retry_policy.rules[503] = RetryRule(
+        max_retries=2, backoff_factor=0, jitter=False
+    )
+    for _ in range(3):
+        _fail_once(fc_server, "/status/systems", "GET", 503)
+
+    with pytest.raises(UnexpectedStatusException):
+        await async_client.systems()
+
+    stats = async_client.request_stats
+    assert stats.retries == 2
+    assert stats.by_status == {503: 3}
+    assert [r.attempt for r in stats.records] == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_async_client_records_transport_errors():
+    client = AsyncFirecrest(
+        "http://localhost:1", ValidAuthorization(),
+        retry_policy=RetryPolicy.disabled(),
+    )
+    with pytest.raises(httpx.ConnectError):
+        await client.systems()
+
+    stats = client.request_stats
+    assert stats.by_status == {"ConnectError": 1}
     assert stats.records[0].request_id is not None
 
 
