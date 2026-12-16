@@ -58,6 +58,8 @@ Counting the requests to FirecREST
 
 The v2 clients count every HTTP request they send to the API in their ``request_stats`` attribute, a :class:`firecrest.v2.RequestStats` object.
 Retries are counted as separate requests, while the transfers of file content to and from the staging area are not counted.
+Requests that get no response, because of a transport error or because they were interrupted (for example by a timeout of ``asyncio.wait_for``), are counted as failed; calls that fail before anything is sent, for example while getting the access token, are not counted.
+The requests for different jobs are grouped in ``by_endpoint``, under keys like ``GET /compute/cluster/jobs/{jobid}``, while the records keep the actual path.
 Besides the counters, the object keeps a bounded history (1000 requests by default) of what was requested, as :class:`firecrest.v2.RequestRecord` objects:
 
 .. code-block:: Python

@@ -23,15 +23,23 @@ constructors.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import logging
+import re
 import threading
 import time
 
-from typing import Any, Callable, Deque, Dict, List, Optional, Union
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Union
+
+import httpx
 
 
 logger = logging.getLogger(__name__)
+
+# The job ID is the only part of the endpoints with an unbounded number of
+# values
+_JOB_ENDPOINT = re.compile(r"^(/compute/[^/]+/jobs/)[^/]+")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,11 +53,12 @@ class RequestRecord:
     endpoint: str
     #: Query parameters of the request.
     params: Dict[str, Any]
-    #: Status code of the response, or ``None`` when the request failed
-    #: with a transport error.
+    #: Status code of the response, or ``None`` when no response was
+    #: received.
     status_code: Optional[int]
     #: Name of the exception class when the request failed with a transport
-    #: error, otherwise ``None``.
+    #: error or was interrupted (e.g. ``CancelledError`` when the task of an
+    #: asynchronous client is cancelled), otherwise ``None``.
     error: Optional[str]
     #: Seconds between sending the request and receiving the response (or
     #: the error).
@@ -66,17 +75,30 @@ class RequestRecord:
 
     @property
     def key(self) -> str:
-        """Method and endpoint, e.g. ``GET /status/systems``."""
-        return f"{self.method} {self.endpoint}"
+        """Method and endpoint, e.g. ``GET /status/systems``. Job IDs are
+        replaced by a placeholder, e.g. ``GET /compute/cluster/jobs/{jobid}``,
+        so that the requests for different jobs are grouped together.
+        """
+        endpoint = _JOB_ENDPOINT.sub(r"\1{jobid}", self.endpoint)
+        return f"{self.method} {endpoint}"
 
     @property
     def failed(self) -> bool:
-        """``True`` for transport errors and for error status codes."""
+        """``True`` for error status codes and when no response was
+        received.
+        """
         return self.status_code is None or self.status_code >= 400
 
     def as_dict(self) -> Dict[str, Any]:
         """The record as a JSON-serialisable dictionary."""
         return dataclasses.asdict(self)
+
+
+class _TrackedRequest:
+    """Handle yielded by :meth:`RequestStats.track`."""
+
+    def __init__(self) -> None:
+        self.response: Optional[httpx.Response] = None
 
 
 class RequestStats:
@@ -113,18 +135,19 @@ class RequestStats:
         self.total: int = 0
         #: Number of requests that were retries of a previous attempt.
         self.retries: int = 0
-        #: Number of requests that failed with a transport error or an
-        #: error status code.
+        #: Number of requests that got an error status code or no response
+        #: (transport error or interrupted request).
         self.failed: int = 0
         #: Sum of the durations of all the requests, in seconds.
         self.total_duration: float = 0.0
         #: Number of requests per HTTP method.
         self.by_method: collections.Counter[str] = collections.Counter()
         #: Number of requests per method and endpoint, keyed like
-        #: ``GET /status/systems``.
+        #: ``GET /status/systems``. The requests for different jobs are
+        #: counted together, see :attr:`RequestRecord.key`.
         self.by_endpoint: collections.Counter[str] = collections.Counter()
-        #: Number of requests per status code. Transport errors are counted
-        #: under the name of the exception class.
+        #: Number of requests per status code. Requests without a response
+        #: are counted under the name of the exception class.
         self.by_status: collections.Counter[Union[int, str]] = (
             collections.Counter()
         )
@@ -190,11 +213,13 @@ class RequestStats:
         response: Any = None,
         exc: Optional[BaseException] = None,
         correlation_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Optional[RequestRecord]:
         """Build a :class:`RequestRecord` from the outcome of a request and
         :meth:`record` it. Either ``response`` (an ``httpx.Response``) or
-        ``exc`` (the transport error) is expected. Returns the record, or
-        ``None`` when the statistics are disabled.
+        ``exc`` (the transport error) is expected. The given tracing IDs are
+        used when they are not found in the headers of the request. Returns
+        the record, or ``None`` when the statistics are disabled.
         """
         if not self.enabled:
             return None
@@ -221,13 +246,58 @@ class RequestStats:
             duration=duration,
             timestamp=timestamp if timestamp is not None else time.time(),
             attempt=attempt,
-            request_id=headers.get("X-Request-ID"),
+            request_id=headers.get("X-Request-ID") or request_id,
             correlation_id=(
                 headers.get("X-Correlation-ID") or correlation_id
             ),
         )
         self.record(record)
         return record
+
+    @contextlib.contextmanager
+    def track(
+        self,
+        method: str,
+        endpoint: str,
+        headers: Dict[str, str],
+        params: Optional[Dict[str, Any]] = None,
+        attempt: int = 0,
+    ) -> Iterator[_TrackedRequest]:
+        """Time the request sent inside the context and :meth:`add` it.
+
+        The ``response`` has to be set on the yielded object. Transport
+        errors are recorded, and so are interruptions (task cancellation,
+        ``KeyboardInterrupt``), because the request may have reached the
+        server. Any other exception means that the request was never sent
+        and is not recorded. All exceptions are propagated.
+        """
+        tracked = _TrackedRequest()
+        error: Optional[BaseException] = None
+        timestamp = time.time()
+        start = time.perf_counter()
+        try:
+            yield tracked
+        except BaseException as exc:
+            if isinstance(exc, httpx.RequestError) or not isinstance(
+                exc, Exception
+            ):
+                error = exc
+
+            raise
+        finally:
+            if tracked.response is not None or error is not None:
+                self.add(
+                    method,
+                    endpoint,
+                    params=params,
+                    attempt=attempt,
+                    timestamp=timestamp,
+                    duration=time.perf_counter() - start,
+                    response=tracked.response,
+                    exc=error,
+                    correlation_id=headers.get("X-Correlation-ID"),
+                    request_id=headers.get("X-Request-ID"),
+                )
 
     def as_dict(self) -> Dict[str, Any]:
         """The counters and the history as a JSON-serialisable dictionary,
