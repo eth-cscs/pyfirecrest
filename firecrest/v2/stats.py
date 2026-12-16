@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import logging
 import threading
 import time
 
 from typing import Any, Callable, Deque, Dict, List, Optional, Union
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,8 +98,9 @@ class RequestStats:
         self.enabled: bool = enabled
         #: Callables invoked with every new :class:`RequestRecord`, right
         #: after it is recorded. Useful to forward the requests to a
-        #: dashboard, a log or a metrics system. Exceptions raised by a
-        #: listener are propagated to the caller of the client method.
+        #: dashboard, a log or a metrics system. An exception raised by a
+        #: listener is logged and otherwise ignored, so that it never
+        #: affects the request or its retries.
         self.listeners: List[Callable[[RequestRecord], None]] = []
         self._lock = threading.Lock()
         self._records: Deque[RequestRecord] = collections.deque(
@@ -166,7 +171,13 @@ class RequestStats:
             self._records.append(record)
 
         for listener in list(self.listeners):
-            listener(record)
+            try:
+                listener(record)
+            except Exception:
+                logger.exception(
+                    f"Request statistics listener {listener!r} failed for "
+                    f"{record.key}"
+                )
 
     def add(
         self,

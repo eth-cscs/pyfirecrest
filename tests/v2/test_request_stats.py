@@ -1,3 +1,5 @@
+import logging
+
 import httpx
 import pytest
 
@@ -99,6 +101,24 @@ def test_stats_disabled_and_listeners():
     stats.listeners.append(seen.append)
     stats.record(_record())
     assert seen == [_record()]
+
+
+def _failing_listener(record):
+    raise RuntimeError("broken listener")
+
+
+def test_failing_listener_is_logged_and_ignored(caplog):
+    stats = RequestStats()
+    seen = []
+    stats.listeners.extend([_failing_listener, seen.append])
+    with caplog.at_level(logging.ERROR, logger="firecrest.v2.stats"):
+        stats.record(_record())
+
+    assert stats.total == 1
+    # The remaining listeners are still notified
+    assert seen == [_record()]
+    assert "GET /status/systems" in caplog.text
+    assert "broken listener" in caplog.text
 
 
 def test_add_builds_record_from_response_and_exception():
@@ -211,6 +231,53 @@ def test_client_records_transport_errors():
     assert stats.by_status == {"ConnectError": 1}
     assert stats.records[0].status_code is None
     assert stats.records[0].request_id is not None
+
+
+def _retry_once_policy():
+    return RetryPolicy(rules={
+        httpx.ConnectError: RetryRule(
+            max_retries=1, backoff_factor=0, jitter=False
+        )
+    })
+
+
+def _fail_then_create_job():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ConnectError("boom", request=request)
+
+        return httpx.Response(201, json={"jobId": 42})
+
+    return httpx.MockTransport(handler)
+
+
+def test_failing_listener_does_not_affect_requests():
+    client = Firecrest(
+        "http://x", ValidAuthorization(), retry_policy=_retry_once_policy()
+    )
+    client._session = httpx.Client(transport=_fail_then_create_job())
+    client.request_stats.listeners.append(_failing_listener)
+
+    # The transport error is retried and the job ID reaches the caller
+    job = client.submit("cluster", "/home/user", script_str="#!/bin/bash")
+    assert job["jobId"] == 42
+    assert client.request_stats.by_status == {"ConnectError": 1, 201: 1}
+
+
+@pytest.mark.asyncio
+async def test_async_failing_listener_does_not_affect_requests():
+    client = AsyncFirecrest(
+        "http://x", ValidAuthorization(), retry_policy=_retry_once_policy()
+    )
+    client._session = httpx.AsyncClient(transport=_fail_then_create_job())
+    client.request_stats.listeners.append(_failing_listener)
+
+    job = await client.submit("cluster", "/home/user", script_str="#!/bin/bash")
+    assert job["jobId"] == 42
+    assert client.request_stats.by_status == {"ConnectError": 1, 201: 1}
 
 
 def test_stats_can_be_shared_and_disabled(fc_server):

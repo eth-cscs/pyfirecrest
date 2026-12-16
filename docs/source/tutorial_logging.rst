@@ -89,5 +89,7 @@ A listener can be registered to be notified of every request as soon as it compl
         lambda r: print(f"{r.method} {r.endpoint} -> {r.status_code or r.error}")
     )
 
+An exception raised by a listener is logged and otherwise ignored, so it never affects the request or its retries.
+
 The same ``RequestStats`` object can be passed to several clients through the ``request_stats`` argument of their constructors, to aggregate their requests.
 Recording can be switched off with ``client.request_stats.enabled = False``.
